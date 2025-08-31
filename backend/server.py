@@ -34,11 +34,12 @@ app.add_middleware(
 client = None
 db = None
 
-# 0x Protocol Client
+# 0x Protocol Client with Mock Support
 class ZeroXClient:
     def __init__(self):
         self.base_url = "https://api.0x.org"
         self.api_key = os.getenv("ZERO_X_API_KEY")
+        self.use_mock = not self.api_key or self.api_key == "demo-key"
         self.headers = {
             "0x-api-key": self.api_key or "demo-key",
             "0x-version": "v2",
@@ -48,7 +49,10 @@ class ZeroXClient:
         self.rate_limiter = RateLimiter()
         
     async def _make_request(self, method: str, endpoint: str, chain_id: str, params: Optional[Dict] = None):
-        """Make rate-limited request to 0x API"""
+        """Make rate-limited request to 0x API or return mock data"""
+        if self.use_mock:
+            return await self._get_mock_response(endpoint, chain_id, params)
+            
         await self.rate_limiter.acquire(chain_id)
         
         async with httpx.AsyncClient(timeout=self.timeout) as client:
@@ -67,6 +71,69 @@ class ZeroXClient:
                 raise HTTPException(status_code=e.response.status_code, detail=f"API Error: {e.response.text}")
             except Exception as e:
                 raise HTTPException(status_code=500, detail=f"Request failed: {str(e)}")
+                
+    async def _get_mock_response(self, endpoint: str, chain_id: str, params: Optional[Dict] = None):
+        """Generate mock responses for testing without API key"""
+        if "/price" in endpoint:
+            return self._mock_price_response(chain_id, params)
+        elif "/quote" in endpoint:
+            return self._mock_quote_response(chain_id, params)
+        else:
+            return {"message": "Mock mode active - no real API calls made"}
+            
+    def _mock_price_response(self, chain_id: str, params: Optional[Dict] = None):
+        """Mock price response for testing"""
+        sell_amount = params.get("sellAmount") if params else "1000000000000000000"  # 1 ETH
+        buy_amount = params.get("buyAmount") if params else "1800000000"  # 1800 USDC
+        
+        return {
+            "chainId": chain_id,
+            "price": "1800.00",
+            "guaranteedPrice": "1798.20",
+            "buyAmount": buy_amount,
+            "sellAmount": sell_amount,
+            "sources": [
+                {"name": "Uniswap_V3", "proportion": "0.45"},
+                {"name": "SushiSwap", "proportion": "0.35"},
+                {"name": "Balancer_V2", "proportion": "0.20"}
+            ],
+            "estimatedGas": "120000",
+            "gasPrice": "35000000000",
+            "protocolFee": "0",
+            "minimumProtocolFee": "0",
+            "buyTokenAddress": params.get("buyToken") if params else "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "sellTokenAddress": params.get("sellToken") if params else "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "allowanceTarget": "0xdef1c0ded9bec7f1a1670819833240f027b25eff"
+        }
+        
+    def _mock_quote_response(self, chain_id: str, params: Optional[Dict] = None):
+        """Mock quote response for testing"""
+        sell_amount = params.get("sellAmount") if params else "1000000000000000000"  # 1 ETH
+        buy_amount = params.get("buyAmount") if params else "1800000000"  # 1800 USDC
+        
+        return {
+            "chainId": chain_id,
+            "price": "1800.00",
+            "guaranteedPrice": "1798.20",
+            "buyAmount": buy_amount,
+            "sellAmount": sell_amount,
+            "sources": [
+                {"name": "Uniswap_V3", "proportion": "0.45"},
+                {"name": "SushiSwap", "proportion": "0.35"},
+                {"name": "Balancer_V2", "proportion": "0.20"}
+            ],
+            "estimatedGas": "120000",
+            "gasPrice": "35000000000",
+            "protocolFee": "0",
+            "minimumProtocolFee": "0",
+            "buyTokenAddress": params.get("buyToken") if params else "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "sellTokenAddress": params.get("sellToken") if params else "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "allowanceTarget": "0xdef1c0ded9bec7f1a1670819833240f027b25eff",
+            "to": "0xdef1c0ded9bec7f1a1670819833240f027b25eff",
+            "data": "0xmock_data_for_testing_1234567890abcdef",
+            "value": "0",
+            "gas": "120000"
+        }
 
 # Rate Limiter
 class RateLimiter:
@@ -151,6 +218,13 @@ class SwapTransaction(BaseModel):
     tx_hash: Optional[str] = None
     status: str = "pending"
     created_at: datetime
+
+class WalletConnection(BaseModel):
+    wallet_address: str
+    chain: str
+    connected_at: datetime
+    disconnected_at: Optional[datetime] = None
+    is_active: bool = True
 
 # Global client instance
 zero_x_client = ZeroXClient()
@@ -341,6 +415,54 @@ async def get_transactions(limit: int = Query(50, le=100)):
         return transactions
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to get transactions: {str(e)}")
+
+@app.post("/api/wallet/connect")
+async def save_wallet_connection(wallet_connection: WalletConnection):
+    """Save wallet connection to database"""
+    try:
+        connection_dict = wallet_connection.dict()
+        connection_dict["connected_at"] = datetime.utcnow()
+        connection_dict["is_active"] = True
+        result = await db.wallet_connections.insert_one(connection_dict)
+        return {"id": str(result.inserted_id), "status": "connected"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to save wallet connection: {str(e)}")
+
+@app.post("/api/wallet/disconnect")
+async def disconnect_wallet(wallet_address: str):
+    """Disconnect wallet by marking as inactive"""
+    try:
+        result = await db.wallet_connections.update_many(
+            {"wallet_address": wallet_address, "is_active": True},
+            {"$set": {"is_active": False, "disconnected_at": datetime.utcnow()}}
+        )
+        return {"status": "disconnected", "modified_count": result.modified_count}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to disconnect wallet: {str(e)}")
+
+@app.get("/api/wallet/connections")
+async def get_active_wallet_connections():
+    """Get all active wallet connections"""
+    try:
+        cursor = db.wallet_connections.find({"is_active": True})
+        connections = await cursor.to_list(length=100)
+        
+        # Convert ObjectId to string
+        for conn in connections:
+            conn["_id"] = str(conn["_id"])
+        
+        return connections
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to get wallet connections: {str(e)}")
+
+@app.delete("/api/wallet/connections")
+async def delete_wallet_connections(wallet_address: str = Query(..., description="Wallet address to delete connections for")):
+    """Permanently delete wallet connections from database"""
+    try:
+        result = await db.wallet_connections.delete_many({"wallet_address": wallet_address})
+        return {"status": "deleted", "deleted_count": result.deleted_count}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to delete wallet connections: {str(e)}")
 
 @app.get("/api/compare/{chain_name}")
 async def compare_prices(

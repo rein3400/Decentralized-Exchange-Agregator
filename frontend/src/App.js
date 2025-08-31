@@ -22,6 +22,7 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [walletAddress, setWalletAddress] = useState('');
   const [connected, setConnected] = useState(false);
+  const [connecting, setConnecting] = useState(false);
   const [transactions, setTransactions] = useState([]);
   const [swapQuote, setSwapQuote] = useState(null);
   const [priceComparison, setPriceComparison] = useState(null);
@@ -87,8 +88,10 @@ function App() {
         // Get price comparison
         await getPriceComparison();
       } else {
-        console.error('Failed to get price quote');
+        const errorData = await response.json().catch(() => ({}));
+        console.error('Failed to get price quote:', response.status, errorData);
         setPriceQuote(null);
+        alert(`Failed to get price quote: ${errorData.detail || 'Unknown error'}`);
       }
     } catch (error) {
       console.error('Error getting price quote:', error);
@@ -144,8 +147,9 @@ function App() {
         const data = await response.json();
         setSwapQuote(data);
       } else {
-        const error = await response.json();
-        alert(`Failed to get swap quote: ${error.detail}`);
+        const error = await response.json().catch(() => ({}));
+        console.error('Failed to get swap quote:', response.status, error);
+        alert(`Failed to get swap quote: ${error.detail || 'Unknown error'}`);
       }
     } catch (error) {
       console.error('Error getting swap quote:', error);
@@ -156,7 +160,10 @@ function App() {
   };
 
   const connectWallet = async () => {
+    if (connecting || connected) return;
+    
     if (typeof window.ethereum !== 'undefined') {
+      setConnecting(true);
       try {
         const accounts = await window.ethereum.request({
           method: 'eth_requestAccounts'
@@ -164,18 +171,66 @@ function App() {
         setWalletAddress(accounts[0]);
         setConnected(true);
         
+        // Save wallet connection to backend
+        try {
+          await fetch(`${API_BASE_URL}/api/wallet/connect`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              wallet_address: accounts[0],
+              chain: selectedChain
+            })
+          });
+        } catch (dbError) {
+          console.warn('Failed to save wallet connection to database:', dbError);
+        }
+        
         // Switch to correct network
         const chainId = SUPPORTED_CHAINS[selectedChain].chainId;
-        await window.ethereum.request({
-          method: 'wallet_switchEthereumChain',
-          params: [{ chainId: `0x${parseInt(chainId).toString(16)}` }]
-        });
+        try {
+          await window.ethereum.request({
+            method: 'wallet_switchEthereumChain',
+            params: [{ chainId: `0x${parseInt(chainId).toString(16)}` }]
+          });
+        } catch (switchError) {
+          // This error code indicates that the chain has not been added to MetaMask
+          if (switchError.code === 4902) {
+            console.warn('Chain not added to MetaMask:', switchError);
+            // You could prompt user to add the chain here
+          }
+          console.warn('Failed to switch network:', switchError);
+        }
       } catch (error) {
         console.error('Failed to connect wallet:', error);
+        if (error.code === -32002) {
+          alert('Wallet connection already in progress. Please check your MetaMask extension.');
+        } else {
+          alert(`Failed to connect wallet: ${error.message}`);
+        }
+      } finally {
+        setConnecting(false);
       }
     } else {
       alert('Please install MetaMask to use this application');
     }
+  };
+
+  const disconnectWallet = async () => {
+    try {
+      // Disconnect wallet from backend
+      await fetch(`${API_BASE_URL}/api/wallet/disconnect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wallet_address: walletAddress })
+      });
+    } catch (error) {
+      console.warn('Failed to disconnect wallet from database:', error);
+    }
+    
+    setWalletAddress('');
+    setConnected(false);
+    setConnecting(false);
+    alert('Wallet disconnected successfully');
   };
 
   const executeSwap = async () => {
@@ -269,8 +324,12 @@ function App() {
         {/* Wallet Connection */}
         <div className="wallet-section">
           {!connected ? (
-            <button className="connect-wallet-btn" onClick={connectWallet}>
-              Connect Wallet
+            <button
+              className="connect-wallet-btn"
+              onClick={connectWallet}
+              disabled={connecting}
+            >
+              {connecting ? 'Connecting...' : 'Connect Wallet'}
             </button>
           ) : (
             <div className="wallet-info">
@@ -278,6 +337,12 @@ function App() {
               <span className="wallet-address">
                 {walletAddress.slice(0, 6)}...{walletAddress.slice(-4)}
               </span>
+              <button
+                className="disconnect-wallet-btn"
+                onClick={disconnectWallet}
+              >
+                Logout
+              </button>
             </div>
           )}
         </div>
